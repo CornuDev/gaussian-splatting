@@ -35,7 +35,6 @@ def render_slot_map(viewpoint_camera, pc, pipe, bg_color, K, normalize=True):
     
     if normalize:
         # Alpha normalization to avoid "gray" results due to low opacity
-        # The sum of all slot maps is equivalent to the accumulated alpha map
         total_alpha = rendered_slots.sum(dim=0, keepdim=True)
         rendered_slots = rendered_slots / (total_alpha + 1e-6)
         
@@ -53,14 +52,12 @@ def visualize_slots(rendered_slots, output_path, prefix, K):
     H, W = hard_mask.shape
     vis_hard = np.zeros((H, W, 3), dtype=np.uint8)
     
-    # Fixed colors for slots 0-3 (R, G, B, Gray)
     colors = [
         [255, 0, 0],     # Slot 0: Red
         [0, 255, 0],     # Slot 1: Green
         [0, 0, 255],     # Slot 2: Blue
         [128, 128, 128], # Slot 3: Gray (Background)
     ]
-    # For K > 4, add more colors
     if K > 4:
         np.random.seed(42)
         extra_colors = np.random.randint(0, 255, size=(K - 4, 3), dtype=np.uint8).tolist()
@@ -72,27 +69,20 @@ def visualize_slots(rendered_slots, output_path, prefix, K):
     Image.fromarray(vis_hard).save(os.path.join(output_path, "hard", f"{prefix}_hard.png"))
     
     # 2. Soft Visualization (per slot)
-    for k in range(min(K, 8)): # Limit to first 8 for space
+    for k in range(min(K, 8)):
         soft_map = (rendered_slots[k].detach().cpu().numpy() * 255).astype(np.uint8)
         Image.fromarray(soft_map).save(os.path.join(output_path, "soft", f"{prefix}_slot_{k}.png"))
 
 def hungarian_match(rendered_slots, gt_masks, cost_type="iou"):
-    """
-    Match K rendered slots to M GT masks.
-    rendered_slots: [K, H, W]
-    gt_masks: [M, H, W]
-    """
     K = rendered_slots.shape[0]
     M = gt_masks.shape[0]
     
     if M == 0:
         return None, None
     
-    # Flatten masks for easier computation
     rendered_slots_f = rendered_slots.view(K, -1)
     gt_masks_f = gt_masks.view(M, -1)
     
-    # Compute cost matrix [K, M]
     if cost_type == "iou":
         intersection = torch.matmul(rendered_slots_f, gt_masks_f.T)
         union = rendered_slots_f.sum(dim=1, keepdim=True) + gt_masks_f.sum(dim=1) - intersection
@@ -103,7 +93,6 @@ def hungarian_match(rendered_slots, gt_masks, cost_type="iou"):
         for m in range(M):
             cost_matrix[:, m] = F.binary_cross_entropy(rendered_slots, gt_masks[m:m+1].expand(K, -1, -1), reduction='none').mean(dim=[1, 2])
     else:
-        # L2 cost
         cost_matrix = torch.cdist(rendered_slots_f, gt_masks_f, p=2)
         
     cost_matrix_cpu = cost_matrix.detach().cpu().numpy()
@@ -111,38 +100,40 @@ def hungarian_match(rendered_slots, gt_masks, cost_type="iou"):
     
     return slot_idx, mask_idx
 
-def get_slot_losses(rendered_slots, gt_masks, pc, slot_idx=None, mask_idx=None, 
-                    lambda_entropy=0.005, lambda_diversity=0.0, mode="fixed"):
+def get_slot_losses(rendered_slots, gt_masks, pc, knn_indices=None, slot_idx=None, mask_idx=None, 
+                    lambda_entropy=0.005, lambda_diversity=0.0, lambda_knn=0.01, mode="fixed"):
     """
     Compute losses for slot assignment.
-    mode: "fixed" for direct mapping, "hungarian" for matching.
     """
-    # 1. Mask reconstruction loss (BCE)
+    # 1. Mask reconstruction loss
     if mode == "fixed":
-        # Fixed mapping: slot 0->mask 0, slot 1->mask 1, etc.
         M = min(rendered_slots.shape[0], gt_masks.shape[0])
         matched_rendered = rendered_slots[:M]
         matched_gt = gt_masks[:M]
     else:
-        # Hungarian matching
         if slot_idx is None:
-            return torch.tensor(0.0).cuda(), torch.tensor(0.0).cuda(), torch.tensor(0.0).cuda()
+            return torch.tensor(0.0, device="cuda"), torch.tensor(0.0, device="cuda"), torch.tensor(0.0, device="cuda"), torch.tensor(0.0, device="cuda")
         matched_rendered = rendered_slots[slot_idx]
         matched_gt = gt_masks[mask_idx]
         
     mask_loss = F.binary_cross_entropy(matched_rendered.clamp(1e-6, 1-1e-6), matched_gt)
     
-    # 2. Entropy loss (Sharp assignment)
-    # Applied to every Gaussian's slot probability distribution
+    # 2. Entropy loss
     slot_probs = F.softmax(pc.get_slot_logits, dim=1)
     entropy = -(slot_probs * torch.log(slot_probs + 1e-8)).sum(dim=1).mean()
     entropy_loss = lambda_entropy * entropy
     
-    # 3. Diversity / Balance loss
+    # 3. Spatial Consistency Loss (KNN Loss)
+    knn_loss = torch.tensor(0.0, device="cuda")
+    if lambda_knn > 0 and knn_indices is not None:
+        neighbor_probs = slot_probs[knn_indices] # [N, K_neigh, K_slots]
+        diff = (slot_probs.unsqueeze(1) - neighbor_probs).pow(2).sum(dim=-1) # [N, K_neigh]
+        knn_loss = lambda_knn * diff.mean()
+
+    # 4. Diversity loss
+    diversity_loss = torch.tensor(0.0, device="cuda")
     if lambda_diversity > 0:
         avg_probs = slot_probs.mean(dim=0)
         diversity_loss = -lambda_diversity * torch.sum(avg_probs * torch.log(avg_probs + 1e-10))
-    else:
-        diversity_loss = torch.tensor(0.0, device="cuda")
     
-    return mask_loss, entropy_loss, diversity_loss
+    return mask_loss, entropy_loss, knn_loss, diversity_loss
