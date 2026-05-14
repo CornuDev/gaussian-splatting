@@ -60,7 +60,19 @@ def calc_iou(pred_mask, gt_mask):
 def training(dataset, opt, pipe, iterations, checkpoint, debug_from, args):
     first_iter = 0
     gaussians = GaussianModel(dataset.sh_degree)
-    scene = Scene(dataset, gaussians, load_iteration=checkpoint)
+    
+    if args.source_model_path:
+        # Load cameras into the NEW model_path, but geometry from SOURCE
+        scene = Scene(dataset, gaussians, load_iteration=None)
+        source_ply = os.path.join(args.source_model_path, "point_cloud", f"iteration_{checkpoint}", "point_cloud.ply")
+        print(f"Loading base geometry from: {source_ply}")
+        if not os.path.exists(source_ply):
+            print(f"Error: Source PLY not found at {source_ply}")
+            sys.exit(1)
+        gaussians.load_ply(source_ply, dataset.train_test_exp)
+        gaussians.setup_exposure(scene.getTrainCameras())
+    else:
+        scene = Scene(dataset, gaussians, load_iteration=checkpoint)
     
     K = dataset.num_slots
     if gaussians.get_slot_logits.shape[0] == 0:
@@ -165,11 +177,15 @@ if __name__ == "__main__":
     
     parser.add_argument('--slot_iterations', default=5000, type=int)
     parser.add_argument('--checkpoint', default=-1, type=int)
+    parser.add_argument('--source_model_path', default=None, type=str, help="Path to the model containing the checkpoint")
     parser.add_argument('--debug_from', default=-1, type=int)
     parser.add_argument('--detect_anomaly', action='store_true', default=False)
     parser.add_argument("--quiet", action="store_true")
     # Controlled MVP arguments
-    parser.add_argument('--controlled_mvp', action='store_true', default=True)
+    parser.add_argument('--controlled_mvp', action='store_true', help="Use fixed slot mapping and K=4")
+    parser.add_argument('--no_controlled_mvp', action='store_false', dest='controlled_mvp', help="Use Hungarian matching")
+    parser.set_defaults(controlled_mvp=True)
+    
     parser.add_argument('--lambda_entropy', default=0.05, type=float)
     parser.add_argument('--lambda_diversity', default=0.0, type=float)
     parser.add_argument('--lambda_knn', default=0.05, type=float)

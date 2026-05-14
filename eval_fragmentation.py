@@ -11,54 +11,36 @@ from PIL import Image
 from tqdm import tqdm
 from scipy.ndimage import label
 from scipy.spatial import KDTree
+from collections import Counter
 
 def load_masks_nested(source_path, cam_image_name):
-    """
-    Load masks from the nested obj_X/m_XXX.png structure.
-    Returns a stack of binary masks [M, H, W].
-    """
     instance_masks_dir = os.path.join(source_path, "instance_masks")
     if not os.path.exists(instance_masks_dir):
         return None
-    
-    # Map image name like 'r_000' to mask name like 'm_000'
     mask_filename = cam_image_name.replace("r_", "m_") + ".png"
-    
     masks = []
-    # Iterate through each object folder (obj_2, obj_3, etc.)
     if os.path.exists(instance_masks_dir):
         for obj_folder in sorted(os.listdir(instance_masks_dir)):
             obj_path = os.path.join(instance_masks_dir, obj_folder)
-            if not os.path.isdir(obj_path):
-                continue
-                
+            if not os.path.isdir(obj_path): continue
             mask_path = os.path.join(obj_path, mask_filename)
             if os.path.exists(mask_path):
                 mask_img = Image.open(mask_path).convert('L')
                 mask_np = np.array(mask_img)
-                # Threshold to binary
                 mask_binary = torch.from_numpy(mask_np > 128).float().cuda()
                 masks.append(mask_binary)
-        
-    if len(masks) == 0:
-        return None
-        
-    return torch.stack(masks)
+    return torch.stack(masks) if masks else None
 
 def evaluate_fragmentation(dataset, pipe, checkpoint, output_path):
     gaussians = GaussianModel(dataset.sh_degree)
     scene = Scene(dataset, gaussians, load_iteration=checkpoint)
-    
     K = gaussians.get_slot_logits.shape[1]
-    print(f"Evaluating {K} slots for fragmentation...")
+    print(f"Evaluating {K} slots...")
     
     bg_color = [1, 1, 1] if dataset.white_background else [0, 0, 0]
     background = torch.tensor(bg_color, dtype=torch.float32, device="cuda")
-    
     test_cams = scene.getTestCameras()
-    if len(test_cams) == 0:
-        print("No test cameras found, using train cameras for evaluation.")
-        test_cams = scene.getTrainCameras()
+    if len(test_cams) == 0: test_cams = scene.getTrainCameras()
         
     os.makedirs(output_path, exist_ok=True)
     
@@ -66,21 +48,21 @@ def evaluate_fragmentation(dataset, pipe, checkpoint, output_path):
     all_purities = []
     all_components = []
     
+    # For Identity Consistency
+    # slot_mappings[frame_idx][slot_k] = object_j
+    slot_mappings = []
+    
     for idx, cam in enumerate(tqdm(test_cams, desc="Evaluating Views")):
-        # 1. Render Slots
         rendered_slots = render_slot_map(cam, gaussians, pipe, background, K, normalize=True)
-        hard_mask = torch.argmax(rendered_slots, dim=0) # [H, W]
-        
-        # 2. Load GT
+        hard_mask = torch.argmax(rendered_slots, dim=0)
         gt_masks = load_masks_nested(dataset.source_path, cam.image_name)
-        if gt_masks is None or gt_masks.shape[0] == 0:
-            continue
+        if gt_masks is None: continue
             
-        # 3. Hungarian Matching for IoU
         slot_idx, mask_idx = hungarian_match(rendered_slots, gt_masks)
         
+        current_frame_mapping = {}
         if slot_idx is not None:
-            # IoU
+            # 1. IoU & Purity
             matched_rendered = rendered_slots[slot_idx] > 0.5
             matched_gt = gt_masks[mask_idx] > 0.5
             intersection = (matched_rendered & matched_gt).sum(dim=[1, 2])
@@ -88,68 +70,89 @@ def evaluate_fragmentation(dataset, pipe, checkpoint, output_path):
             iou = intersection / (union + 1e-6)
             all_ious.extend(iou.cpu().numpy().tolist())
             
-            # Purity
-            # For each matched slot, what % of its area belongs to the matched GT mask?
             for i, s_idx in enumerate(slot_idx):
+                current_frame_mapping[int(s_idx)] = int(mask_idx[i])
                 slot_mask = (hard_mask == s_idx)
-                if slot_mask.sum() == 0:
-                    all_purities.append(0.0)
-                    continue
-                overlap = (slot_mask & matched_gt[i].bool()).sum().float()
-                purity = overlap / slot_mask.sum().float()
-                all_purities.append(purity.item())
+                if slot_mask.sum() > 0:
+                    purity = (slot_mask & matched_gt[i].bool()).sum().float() / slot_mask.sum().float()
+                    all_purities.append(purity.item())
         
-        # 4. Connected Components (2D)
-        # Average number of components across all non-background slots (assuming last slot is bg if K=4)
-        view_components = []
-        for k in range(K):
-            slot_binary = (hard_mask == k).cpu().numpy()
-            if slot_binary.sum() > 10: # Ignore tiny noise
-                _, num_feat = label(slot_binary)
-                view_components.append(num_feat)
-        if view_components:
-            all_components.append(np.mean(view_components))
+        slot_mappings.append(current_frame_mapping)
+        
+        # 2. Connected Components
+        view_comp = [label((hard_mask == k).cpu().numpy())[1] for k in range(K) if (hard_mask == k).sum() > 10]
+        if view_comp: all_components.append(np.mean(view_comp))
 
-    # 5. 3D Neighbor Smoothness
-    print("Computing 3D Neighbor Smoothness (K=8)...")
+    # --- Identity Consistency Calculation ---
+    num_frames = len(slot_mappings)
+    slot_history = {k: [] for k in range(K)}
+    for mapping in slot_mappings:
+        for k in range(K):
+            if k in mapping: slot_history[k].append(mapping[k])
+            else: slot_history[k].append(-1) # -1 means unmatched/background
+            
+    global_consensus = {}
+    switch_count = 0
+    consistency_scores = []
+    
+    for k in range(K):
+        history = [obj_id for obj_id in slot_history[k] if obj_id != -1]
+        if not history:
+            consistency_scores.append(0.0)
+            continue
+        # Find most frequent object ID for this slot
+        most_common_obj, count = Counter(history).most_common(1)[0]
+        global_consensus[k] = most_common_obj
+        consistency = count / num_frames
+        consistency_scores.append(consistency)
+        
+        # Count switches (deviations from consensus)
+        for obj_id in slot_history[k]:
+            if obj_id != most_common_obj:
+                switch_count += 1
+
+    # 3D Neighbor Smoothness
     xyz = gaussians.get_xyz.detach().cpu().numpy()
     tree = KDTree(xyz)
-    _, indices = tree.query(xyz, k=9) # include self
-    neighbor_indices = indices[:, 1:] # [N, 8]
-    
+    _, indices = tree.query(xyz, k=9)
     slot_labels = torch.argmax(gaussians.get_slot_logits, dim=1).cpu().numpy()
-    neighbor_labels = slot_labels[neighbor_indices] # [N, 8]
-    
-    # Check how many neighbors have the same label as the point itself
-    matches = (neighbor_labels == slot_labels[:, None])
-    smoothness = matches.mean()
+    smoothness = (slot_labels[indices[:, 1:]] == slot_labels[:, None]).mean()
 
-    # Summary
     m_iou = np.mean(all_ious) if all_ious else 0.0
     m_purity = np.mean(all_purities) if all_purities else 0.0
     m_comp = np.mean(all_components) if all_components else 0.0
-    
+    m_ic = np.mean(consistency_scores)
+
     report = f"""
-Segmentation Quality Report (Iter {checkpoint})
+Experiment 5: Slot Identity & Persistence Report
 ---------------------------------------------
-Mean IoU:            {m_iou:.4f} (Target > 0.8)
-Purity:              {m_purity:.4f} (Target > 0.9)
-Connected Components: {m_comp:.2f} (Target < 2.0 for simple objects)
-3D Smoothness:       {smoothness:.4f} (Target > 0.9)
+Target Iteration:     {checkpoint}
+Slot Count (K):       {K}
 ---------------------------------------------
+Mean IoU:             {m_iou:.4f}
+Purity:               {m_purity:.4f}
+Connected Components: {m_comp:.2f}
+3D Smoothness:        {smoothness:.4f}
+---------------------------------------------
+Identity Consistency: {m_ic:.2%}" (High is better)
+Slot Switching Count: {switch_count} (Low is better)
+---------------------------------------------
+Global Consensus Mapping:
 """
+    for k, obj in global_consensus.items():
+        report += f"  Slot {k} -> Object {obj}\n"
+
     print(report)
-    with open(os.path.join(output_path, "fragmentation_report.txt"), "w") as f:
+    with open(os.path.join(output_path, "identity_report.txt"), "w") as f:
         f.write(report)
 
 if __name__ == "__main__":
-    parser = ArgumentParser(description="Fragmentation evaluation for Gaussian-to-Slot Assignment")
+    parser = ArgumentParser(description="Identity consistency evaluation")
     lp = ModelParams(parser)
     pp = PipelineParams(parser)
     parser.add_argument('--checkpoint', default=-1, type=int)
-    parser.add_argument('--output_path', default="eval_fragmentation", type=str)
+    parser.add_argument('--output_path', default="eval_identity", type=str)
     parser.add_argument("--quiet", action="store_true")
     args = parser.parse_args(sys.argv[1:])
-    
     safe_state(args.quiet)
     evaluate_fragmentation(lp.extract(args), pp.extract(args), args.checkpoint, args.output_path)
