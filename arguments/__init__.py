@@ -56,6 +56,7 @@ class ModelParams(ParamGroup):
         self.train_test_exp = False
         self.data_device = "cuda"
         self.eval = False
+        self.num_slots = 16
         super().__init__(parser, "Loading Parameters", sentinel)
 
     def extract(self, args):
@@ -75,6 +76,7 @@ class OptimizationParams(ParamGroup):
     def __init__(self, parser):
         self.iterations = 30_000
         self.position_lr_init = 0.00016
+        self.position_lr_init = 0.00016
         self.position_lr_final = 0.0000016
         self.position_lr_delay_mult = 0.01
         self.position_lr_max_steps = 30_000
@@ -86,6 +88,7 @@ class OptimizationParams(ParamGroup):
         self.exposure_lr_final = 0.001
         self.exposure_lr_delay_steps = 0
         self.exposure_lr_delay_mult = 0.0
+        self.slot_lr = 0.01
         self.percent_dense = 0.01
         self.lambda_dssim = 0.2
         self.densification_interval = 100
