@@ -20,3 +20,4 @@ python train_slot.py \
 
 python eval_fragmentation.py -s ../data/blender_harder_scene_nerf -m output/experiment_fixed --checkpoint 3000 --output_path output/experiment_fixed/identity_report
 python eval_fragmentation.py -s ../data/blender_harder_scene_nerf -m output/experiment_hungarian --checkpoint 3000 --output_path output/experiment_hungarian/identity_report
+
